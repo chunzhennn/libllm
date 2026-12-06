@@ -1,0 +1,16 @@
+BasedOnStyle: Google
+Language: Cpp
+Standard: Latest
+ColumnLimit: 100
+IndentWidth: 2
+AccessModifierOffset: -1
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+BinPackArguments: true
+BinPackParameters: true
+DerivePointerAlignment: false

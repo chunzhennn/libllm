@@ -1,0 +1,42 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(OpenSSL)
+find_dependency(Boost)
+
+set(_llm_extra_libs "")
+if(@LLM_CONFIG_HAS_ZLIB@)
+  find_dependency(ZLIB)
+  list(APPEND _llm_extra_libs ZLIB::ZLIB)
+endif()
+if(@LLM_CONFIG_SYSTEM_YYJSON@)
+  find_dependency(yyjson)
+  if(TARGET yyjson::yyjson)
+    list(APPEND _llm_extra_libs yyjson::yyjson)
+  elseif(TARGET yyjson)
+    list(APPEND _llm_extra_libs yyjson)
+  endif()
+endif()
+
+find_package(nlohmann_json QUIET)
+if(NOT TARGET nlohmann_json::nlohmann_json)
+  add_library(nlohmann_json::nlohmann_json INTERFACE IMPORTED)
+  set_target_properties(nlohmann_json::nlohmann_json PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@")
+endif()
+
+set(_llm_boost_include "")
+if(TARGET Boost::asio)
+  set(_llm_boost_target Boost::asio)
+else()
+  set(_llm_boost_target "")
+  set(_llm_boost_include ${Boost_INCLUDE_DIRS})
+endif()
+
+if(NOT TARGET llm::llm)
+  add_library(llm::llm STATIC IMPORTED)
+  set_target_properties(llm::llm PROPERTIES
+    IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/libllm.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@;${_llm_boost_include}"
+    INTERFACE_LINK_LIBRARIES "${_llm_boost_target};OpenSSL::SSL;OpenSSL::Crypto;Threads::Threads;nlohmann_json::nlohmann_json;${_llm_extra_libs}")
+endif()

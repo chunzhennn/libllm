@@ -1,0 +1,5 @@
+build/
+*.env
+.env
+secrets/
+compile_commands.json

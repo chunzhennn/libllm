@@ -1,19 +1,11 @@
 #include "detail/protocol_common.hpp"
 
-#include "detail/defaults_merge.hpp"
+#include "detail/http_error.hpp"
 #include "detail/url.hpp"
-#include "detail/yyjson_codec.hpp"
 
 #include <llm/visit.hpp>
 
 namespace llm::detail {
-
-std::string trim_slash(std::string s) {
-  while (!s.empty() && s.back() == '/') {
-    s.pop_back();
-  }
-  return s;
-}
 
 std::string make_data_uri(std::string_view media_type, std::string_view data) {
   return "data:" + std::string{media_type} + ";base64," + std::string{data};
@@ -93,36 +85,6 @@ stop_reason with_tool_calls(stop_reason reason, bool has_tool_calls) noexcept {
   return reason;
 }
 
-token_usage parse_usage_yy(yyjson_val* u) noexcept {
-  token_usage out;
-  if (u == nullptr || !yyjson_is_obj(u)) {
-    return out;
-  }
-  out.input_tokens = yy_int(u, "prompt_tokens", yy_int(u, "input_tokens", 0));
-  out.output_tokens = yy_int(u, "completion_tokens", yy_int(u, "output_tokens", 0));
-  out.total_tokens = yy_int(u, "total_tokens", out.input_tokens + out.output_tokens);
-
-  if (yyjson_val* id = yy_obj(u, "input_tokens_details")) {
-    out.cache_read_tokens = yy_int(id, "cached_tokens", out.cache_read_tokens);
-  }
-  if (yyjson_val* pd = yy_obj(u, "prompt_tokens_details")) {
-    out.cache_read_tokens = yy_int(pd, "cached_tokens", out.cache_read_tokens);
-    out.cache_write_tokens = yy_int(pd, "cache_write_tokens", out.cache_write_tokens);
-  }
-  out.cache_read_tokens = yy_int(u, "cache_read_input_tokens", out.cache_read_tokens);
-  out.cache_write_tokens = yy_int(u, "cache_creation_input_tokens", out.cache_write_tokens);
-
-  if (yyjson_val* od = yy_obj(u, "output_tokens_details")) {
-    out.reasoning_tokens = yy_int(od, "reasoning_tokens", out.reasoning_tokens);
-  }
-  if (yyjson_val* cd = yy_obj(u, "completion_tokens_details")) {
-    out.reasoning_tokens = yy_int(cd, "reasoning_tokens", out.reasoning_tokens);
-  }
-
-  out.cost_usd = yy_opt_num(u, "cost");
-  return out;
-}
-
 void merge_gateway_extras(generate_options const& options, endpoint const& ep, json& extra) {
   if (ep.dialect.openrouter_extensions) {
     if (auto v = options.openrouter.fallback_models.resolve()) {
@@ -138,6 +100,34 @@ void merge_gateway_extras(generate_options const& options, endpoint const& ep, j
   if (auto eb = options.extra_body.resolve(); eb && eb->is_object()) {
     extra = deep_merge_json(std::move(extra), *eb);
   }
+}
+
+bool allow_openrouter_empty_model(generate_request const& req, endpoint const& ep) noexcept {
+  return ep.dialect.openrouter_extensions && req.options.openrouter.fallback_models.has_value() &&
+         !req.options.openrouter.fallback_models.value().empty();
+}
+
+request_defaults to_request_defaults(generate_request const& req) {
+  return request_defaults{
+      .model = req.model,
+      .system = req.system,
+      .tools = req.tools,
+      .choice = req.choice,
+      .options = req.options,
+      .extra_headers = req.extra_headers,
+      .timeout = req.timeout,
+      .retry = req.retry,
+  };
+}
+
+void append_system_text(std::string& dst, std::string_view part) {
+  if (part.empty()) {
+    return;
+  }
+  if (!dst.empty()) {
+    dst += "\n\n";
+  }
+  dst += part;
 }
 
 result<void> validate_extra_body(param<json> const& extra_body) {
@@ -166,11 +156,63 @@ result<void> validate_endpoint_and_model(endpoint const& ep, std::string_view mo
 }
 
 result<void> validate_req(generate_request const& req, endpoint const& ep) {
-  bool has_or_fallbacks = ep.dialect.openrouter_extensions &&
-                          req.options.openrouter.fallback_models.has_value() &&
-                          !req.options.openrouter.fallback_models.value().empty();
-  return validate_endpoint_and_model(ep, req.model.resolve().value_or(""), has_or_fallbacks,
-                                     req.options.extra_body);
+  return validate_endpoint_and_model(ep, req.model.resolve().value_or(""),
+                                     allow_openrouter_empty_model(req, ep), req.options.extra_body);
+}
+
+result<yy_doc> parse_json_object(std::string_view body, std::string_view not_obj_msg) {
+  auto doc = read_yyjson(body);
+  if (!doc) {
+    return std::unexpected(doc.error());
+  }
+  if (!yyjson_is_obj(doc->root)) {
+    return std::unexpected(error{error_kind::decode, std::string{not_obj_msg}});
+  }
+  return doc;
+}
+
+result<yy_doc> parse_json_object_or_vendor_error(std::string_view body,
+                                                 std::string_view not_obj_msg,
+                                                 std::string_view vendor_err_ctx,
+                                                 std::string_view request_id,
+                                                 bool check_type_error) {
+  auto doc = parse_json_object(body, not_obj_msg);
+  if (!doc) {
+    return std::unexpected(doc.error());
+  }
+  yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
+  bool has_err_field = err_val != nullptr && !yyjson_is_null(err_val);
+  if (has_err_field || (check_type_error && yy_str(doc->root, "type") == "error")) {
+    return std::unexpected(vendor_error_from_yyjson(has_err_field ? err_val : doc->root,
+                                                    vendor_err_ctx, 200, request_id));
+  }
+  return doc;
+}
+
+std::string_view resolve_sse_event_type(std::string_view event_name, yyjson_val* root) noexcept {
+  if (event_name.empty() || event_name == "message") {
+    return yy_str(root, "type", "message");
+  }
+  return event_name;
+}
+
+result<encoded_wire_request> finalize_wire_request(yy_mut_doc& doc, yyjson_mut_val* root,
+                                                   param<json> const& extra_body, std::string path,
+                                                   std::vector<http_query_param> query,
+                                                   std::vector<http_header> headers) {
+  if (auto eb = extra_body.resolve(); eb && eb->is_object()) {
+    doc.merge_object(root, *eb);
+  }
+  auto body = doc.dump(root);
+  if (!body) {
+    return std::unexpected(error{error_kind::serialization, "failed to serialize request body"});
+  }
+  encoded_wire_request wire;
+  wire.path = std::move(path);
+  wire.query = std::move(query);
+  wire.headers = std::move(headers);
+  wire.body = std::move(*body);
+  return wire;
 }
 
 }  // namespace llm::detail

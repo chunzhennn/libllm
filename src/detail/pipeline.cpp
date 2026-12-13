@@ -161,25 +161,33 @@ std::shared_ptr<protocol_adapter> client_core::adapter(protocol_kind kind) const
   return it == adapters.end() ? nullptr : it->second;
 }
 
-task<result<response>> client_core::generate(endpoint ep, protocol_kind proto,
-                                             request_defaults const& client_defaults,
-                                             request_defaults const& model_defaults,
-                                             generate_request req) const {
+namespace {
+
+struct prepared_unified_call {
+  std::shared_ptr<protocol_adapter> ad;
+  encoded_wire_request wire;
+  execution_params params;
+  param<bool> capture_raw;
+};
+
+result<prepared_unified_call> prepare_unified_call(client_core const& core, endpoint ep,
+                                                   protocol_kind proto,
+                                                   request_defaults const& client_defaults,
+                                                   request_defaults const& model_defaults,
+                                                   generate_request const& req, bool stream) {
   auto effective = merge_request(client_defaults, model_defaults, req);
   if (auto v = validate_req(effective, ep); !v) {
-    co_return std::unexpected(v.error());
+    return std::unexpected(v.error());
   }
-  auto ad = adapter(proto);
+  auto ad = core.adapter(proto);
   if (!ad) {
-    co_return std::unexpected(
+    return std::unexpected(
         error{error_kind::unsupported_feature, "protocol adapter not registered"});
   }
-  auto wire = ad->encode_request(effective, ep, false);
+  auto wire = ad->encode_request(effective, ep, stream);
   if (!wire) {
-    co_return std::unexpected(wire.error());
+    return std::unexpected(wire.error());
   }
-
-  bool capture_raw = effective.options.capture_raw_response.resolve().value_or(true);
   execution_params params{
       .ep = std::move(ep),
       .proto = proto,
@@ -188,9 +196,29 @@ task<result<response>> client_core::generate(endpoint ep, protocol_kind proto,
       .timeout = effective.timeout.resolve(),
       .retry = effective.retry.resolve(),
   };
+  return prepared_unified_call{
+      .ad = std::move(ad),
+      .wire = std::move(*wire),
+      .params = std::move(params),
+      .capture_raw = effective.options.capture_raw_response,
+  };
+}
 
+}  // namespace
+
+task<result<response>> client_core::generate(endpoint ep, protocol_kind proto,
+                                             request_defaults const& client_defaults,
+                                             request_defaults const& model_defaults,
+                                             generate_request req) const {
+  auto prep = prepare_unified_call(*this, std::move(ep), proto, client_defaults, model_defaults,
+                                   req, false);
+  if (!prep) {
+    co_return std::unexpected(prep.error());
+  }
+  bool capture_raw = prep->capture_raw.resolve().value_or(true);
+  auto ad = std::move(prep->ad);
   co_return co_await execute_unary_custom<response>(
-      std::move(params), std::move(*wire),
+      std::move(prep->params), std::move(prep->wire),
       [ad, capture_raw](std::string_view body, std::string_view rid) {
         return ad->decode_response(body, rid, capture_raw);
       });
@@ -200,34 +228,17 @@ task<result<response_stream>> client_core::stream(endpoint ep, protocol_kind pro
                                                   request_defaults const& client_defaults,
                                                   request_defaults const& model_defaults,
                                                   generate_request req) const {
-  auto effective = merge_request(client_defaults, model_defaults, req);
-  if (auto v = validate_req(effective, ep); !v) {
-    co_return std::unexpected(v.error());
+  auto prep = prepare_unified_call(*this, std::move(ep), proto, client_defaults, model_defaults,
+                                   req, true);
+  if (!prep) {
+    co_return std::unexpected(prep.error());
   }
-  auto ad = adapter(proto);
-  if (!ad) {
-    co_return std::unexpected(
-        error{error_kind::unsupported_feature, "protocol adapter not registered"});
-  }
-  auto wire = ad->encode_request(effective, ep, true);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-
-  bool capture_raw_stream = effective.options.capture_raw_response.resolve().value_or(false);
-  bool capture_raw_fallback = effective.options.capture_raw_response.resolve().value_or(true);
-  endpoint ep_for_decoder = ep;
-  execution_params params{
-      .ep = std::move(ep),
-      .proto = proto,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-
+  bool capture_raw_stream = prep->capture_raw.resolve().value_or(false);
+  bool capture_raw_fallback = prep->capture_raw.resolve().value_or(true);
+  endpoint ep_for_decoder = prep->params.ep;
+  auto ad = std::move(prep->ad);
   co_return co_await execute_stream_custom<stream_event, response>(
-      std::move(params), std::move(*wire),
+      std::move(prep->params), std::move(prep->wire),
       [ad, ep_for_decoder = std::move(ep_for_decoder), capture_raw_stream]() {
         return ad->make_stream_decoder(ep_for_decoder, capture_raw_stream);
       },

@@ -6,6 +6,7 @@
 #include "detail/pipeline.hpp"
 #include "detail/protocol_common.hpp"
 #include "detail/protocol_factory.hpp"
+#include "detail/protocol_ops.hpp"
 #include "detail/stream_core.hpp"
 #include "detail/url.hpp"
 #include "detail/yyjson_codec.hpp"
@@ -122,10 +123,7 @@ request defaults_to_native(request_defaults const& d) {
   out.safety_settings = d.options.gemini.safety_settings;
   out.cached_content = d.options.gemini.cached_content;
   out.extra_body = d.options.extra_body;
-  out.capture_raw = d.options.capture_raw_response;
-  out.extra_headers = d.extra_headers;
-  out.timeout = d.timeout;
-  out.retry = d.retry;
+  copy_common_defaults(d, out);
   return out;
 }
 
@@ -163,16 +161,7 @@ request merge_native_requests(request const& base, request const& over) {
   out.generation = merge_generation(base.generation, over.generation);
   out.safety_settings = mp(base.safety_settings, over.safety_settings);
   out.cached_content = mp(base.cached_content, over.cached_content);
-  out.capture_raw = mp(base.capture_raw, over.capture_raw);
-  if (base.extra_body.has_value() && over.extra_body.has_value()) {
-    out.extra_body = deep_merge_json(base.extra_body.value(), over.extra_body.value());
-  } else {
-    out.extra_body = mp(base.extra_body, over.extra_body);
-  }
-  out.extra_headers = merge_headers(base.extra_headers, over.extra_headers);
-  out.timeout = mp(base.timeout, over.timeout);
-  out.retry = mp(base.retry, over.retry);
-  out.inherit_defaults = true;
+  merge_common_request_fields(base, over, out);
   return out;
 }
 
@@ -465,21 +454,11 @@ result<encoded_wire_request> encode_native_request(request const& req, endpoint 
     doc.add_str(root, "cachedContent", *cc);
   }
 
-  if (auto eb = req.extra_body.resolve(); eb && eb->is_object()) {
-    doc.merge_object(root, *eb);
-  }
-
-  encoded_wire_request out;
-  out.path = std::move(*path);
+  std::vector<http_query_param> query;
   if (stream) {
-    out.query.push_back({"alt", "sse"});
+    query.push_back({"alt", "sse"});
   }
-  auto body = doc.dump(root);
-  if (!body) {
-    return std::unexpected(error{error_kind::serialization, "failed to serialize request body"});
-  }
-  out.body = std::move(*body);
-  return out;
+  return finalize_wire_request(doc, root, req.extra_body, std::move(*path), std::move(query));
 }
 
 usage_metadata_info parse_native_usage(yyjson_val* u) {
@@ -621,17 +600,10 @@ response parse_native_response_obj(yyjson_val* root, std::string_view request_id
 
 result<response> decode_native_response(std::string_view body, std::string_view request_id,
                                         bool capture_raw) {
-  auto doc = read_yyjson(body);
+  auto doc = parse_json_object_or_vendor_error(
+      body, "Gemini response must be a JSON object", "Gemini provider error", request_id);
   if (!doc) {
     return std::unexpected(doc.error());
-  }
-  if (!yyjson_is_obj(doc->root)) {
-    return std::unexpected(error{error_kind::decode, "Gemini response must be a JSON object"});
-  }
-  if (yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
-      err_val != nullptr && !yyjson_is_null(err_val)) {
-    return std::unexpected(
-        vendor_error_from_yyjson(err_val, "Gemini provider error", 200, request_id));
   }
 
   std::size_t synth_counter = 0;
@@ -832,28 +804,13 @@ result<part> unified_part_to_native(content_part const& p) {
 }
 
 result<request> unified_to_native_request(generate_request const& req) {
-  request out = defaults_to_native(request_defaults{
-      .model = req.model,
-      .system = req.system,
-      .tools = req.tools,
-      .choice = req.choice,
-      .options = req.options,
-      .extra_headers = req.extra_headers,
-      .timeout = req.timeout,
-      .retry = req.retry,
-  });
+  request out = defaults_to_native(to_request_defaults(req));
   out.inherit_defaults = false;
 
   std::string sys = req.system.resolve().value_or("");
   for (auto const& m : req.messages) {
     if (m.role == role::system || m.role == role::developer) {
-      auto t = content_text(m.parts);
-      if (!t.empty()) {
-        if (!sys.empty()) {
-          sys += "\n\n";
-        }
-        sys += t;
-      }
+      append_system_text(sys, content_text(m.parts));
       continue;
     }
 
@@ -1012,16 +969,10 @@ class gemini_stream_core {
     if (data == "[DONE]") {
       return std::nullopt;
     }
-    auto doc = read_yyjson(data);
+    auto doc = parse_json_object_or_vendor_error(data, "Gemini SSE frame must be JSON object",
+                                                 "Gemini stream error");
     if (!doc) {
       return std::unexpected(doc.error());
-    }
-    if (!yyjson_is_obj(doc->root)) {
-      return std::unexpected(error{error_kind::decode, "Gemini SSE frame must be JSON object"});
-    }
-    if (yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
-        err_val != nullptr && !yyjson_is_null(err_val)) {
-      return std::unexpected(vendor_error_from_yyjson(err_val, "Gemini stream error", 200));
     }
 
     response frame =
@@ -1061,39 +1012,12 @@ using native_gemini_stream_decoder = core_stream_decoder<response, response, gem
 
 // The Unified view of the same state machine. Gemini delivers function calls whole, so each one is
 // announced and completed back to back; parts without a Unified counterpart become vendor_event.
-class unified_gemini_stream_decoder final : public stream_decoder {
+class unified_gemini_stream_decoder final
+    : public unified_stream_decoder_base<unified_gemini_stream_decoder, gemini_stream_core,
+                                         native_response_to_unified> {
  public:
-  explicit unified_gemini_stream_decoder(bool capture_raw) : core_(capture_raw) {}
+  using unified_stream_decoder_base::unified_stream_decoder_base;
 
-  task<result<bool>> on_sse_event(std::string_view event_name, std::string_view data,
-                                  event_emitter& emit) override {
-    auto frame = core_.on_event(event_name, data);
-    if (!frame) {
-      co_return std::unexpected(frame.error());
-    }
-    if (!*frame) {
-      co_return true;
-    }
-    co_return co_await project(std::move(**frame), emit);
-  }
-
-  result<llm::response> finish(std::string_view request_id) override {
-    auto nat = core_.finish(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
-  result<llm::response> finish_partial(std::string_view request_id) override {
-    auto nat = core_.finish_partial(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
- private:
   task<bool> project(response&& frame, event_emitter& emit) {
     auto const& agg = core_.state();
     if (!started_ && (!agg.response_id.empty() || !agg.model_version.empty())) {
@@ -1158,6 +1082,7 @@ class unified_gemini_stream_decoder final : public stream_decoder {
     co_return true;
   }
 
+ private:
   task<bool> vendor_part(part const& p, event_emitter& emit) {
     std::string type = "part";
     json payload = json::object();
@@ -1181,100 +1106,55 @@ class unified_gemini_stream_decoder final : public stream_decoder {
     co_return co_await emit(stream_events::vendor_event{std::move(type), std::move(payload)});
   }
 
-  gemini_stream_core core_;
   bool started_ = false;
 };
 
-class gemini_adapter final : public protocol_adapter {
- public:
-  protocol_kind kind() const noexcept override { return protocol_kind::gemini; }
+struct gemini_traits {
+  static constexpr protocol_kind kind = protocol_kind::gemini;
+  static constexpr bool supports_openrouter_empty_model = false;
+  using request_type = request;
+  using response_type = response;
+  using stream_event_type = response;
 
-  result<encoded_wire_request> encode_request(generate_request const& req, endpoint const& ep,
-                                              bool stream) const override {
-    if (auto v = validate_req(req, ep); !v) {
-      return std::unexpected(v.error());
-    }
-    auto nat = unified_to_native_request(req);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return encode_native_request(*nat, ep, stream);
+  static request defaults_to_native(request_defaults const& d, endpoint const&) {
+    return proto::gemini::defaults_to_native(d);
   }
-
-  result<llm::response> decode_response(std::string_view body, std::string_view request_id,
-                                        bool capture_raw) const override {
-    auto nat = decode_native_response(body, request_id, capture_raw);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
+  static request merge_native(request const& base, request const& over) {
+    return merge_native_requests(base, over);
   }
-
-  std::unique_ptr<stream_decoder> make_stream_decoder(endpoint const&,
-                                                      bool capture_raw) const override {
+  static result<request> unified_to_native(generate_request const& req, endpoint const&) {
+    return unified_to_native_request(req);
+  }
+  static result<encoded_wire_request> encode_native(request const& req, endpoint const& ep,
+                                                    bool stream, bool) {
+    return encode_native_request(req, ep, stream);
+  }
+  static result<response> decode_native(std::string_view body, std::string_view request_id,
+                                        bool capture_raw) {
+    return decode_native_response(body, request_id, capture_raw);
+  }
+  static llm::response native_to_unified(response const& r) {
+    return native_response_to_unified(r);
+  }
+  static std::unique_ptr<stream_decoder> make_unified_decoder(endpoint const&, bool capture_raw) {
     return std::make_unique<unified_gemini_stream_decoder>(capture_raw);
+  }
+  static std::unique_ptr<typed_stream_decoder<response, response>> make_native_decoder(
+      endpoint const&, bool capture_raw) {
+    return std::make_unique<native_gemini_stream_decoder>(capture_raw);
   }
 };
 
-request resolve_view_request(client_core const& core, request const& view_defaults,
-                             request const& call) {
-  if (!call.inherit_defaults) {
-    return call;
-  }
-  auto client_defs = core.defaults.load(std::memory_order_acquire);
-  auto base = defaults_to_native(*client_defs);
-  auto mid = merge_native_requests(base, view_defaults);
-  return merge_native_requests(mid, call);
-}
+using gemini_adapter = basic_protocol_adapter<gemini_traits>;
 
 }  // namespace
 
 task<result<response>> client_view::generate_content(request req) const {
-  auto effective = resolve_view_request(*core_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, false);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::gemini,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_unary_custom<response>(
-      std::move(params), std::move(*wire),
-      [capture_raw](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw);
-      });
+  return execute_native_unary<gemini_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 task<result<gemini_stream>> client_view::stream_generate_content(request req) const {
-  auto effective = resolve_view_request(*core_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, true);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw_stream = effective.capture_raw.resolve().value_or(false);
-  bool capture_raw_fallback = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::gemini,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_stream_custom<response, response>(
-      std::move(params), std::move(*wire),
-      [capture_raw_stream]() -> std::unique_ptr<typed_stream_decoder<response, response>> {
-        return std::make_unique<native_gemini_stream_decoder>(capture_raw_stream);
-      },
-      [capture_raw_fallback](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw_fallback);
-      });
+  return execute_native_stream<gemini_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 client_view client_view::with_defaults(request defaults) const {

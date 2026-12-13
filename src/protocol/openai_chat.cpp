@@ -5,6 +5,7 @@
 #include "detail/pipeline.hpp"
 #include "detail/protocol_common.hpp"
 #include "detail/protocol_factory.hpp"
+#include "detail/protocol_ops.hpp"
 #include "detail/stream_core.hpp"
 #include "detail/yyjson_codec.hpp"
 
@@ -80,14 +81,7 @@ request defaults_to_native(request_defaults const& d, endpoint const& ep) {
       extra["reasoning"]["exclude"] = !*v;
     }
   }
-  merge_gateway_extras(d.options, ep, extra);
-  if (!extra.empty()) {
-    out.extra_body = std::move(extra);
-  }
-  out.capture_raw = d.options.capture_raw_response;
-  out.extra_headers = d.extra_headers;
-  out.timeout = d.timeout;
-  out.retry = d.retry;
+  copy_gateway_defaults(d, ep, out, std::move(extra));
   return out;
 }
 
@@ -120,16 +114,7 @@ request merge_native_requests(request const& base, request const& over) {
   out.prediction = mp(base.prediction, over.prediction);
   out.logit_bias = mp(base.logit_bias, over.logit_bias);
   out.metadata = mp(base.metadata, over.metadata);
-  out.capture_raw = mp(base.capture_raw, over.capture_raw);
-  if (base.extra_body.has_value() && over.extra_body.has_value()) {
-    out.extra_body = deep_merge_json(base.extra_body.value(), over.extra_body.value());
-  } else {
-    out.extra_body = mp(base.extra_body, over.extra_body);
-  }
-  out.extra_headers = merge_headers(base.extra_headers, over.extra_headers);
-  out.timeout = mp(base.timeout, over.timeout);
-  out.retry = mp(base.retry, over.retry);
-  out.inherit_defaults = true;
+  merge_common_request_fields(base, over, out);
   return out;
 }
 
@@ -430,18 +415,7 @@ result<encoded_wire_request> encode_native_request(request const& req, endpoint 
     doc.add_val(root, "stream_options", so);
   }
 
-  if (auto eb = req.extra_body.resolve(); eb && eb->is_object()) {
-    doc.merge_object(root, *eb);
-  }
-
-  encoded_wire_request wire;
-  wire.path = "/chat/completions";
-  auto body = doc.dump(root);
-  if (!body) {
-    return std::unexpected(error{error_kind::serialization, "failed to serialize request body"});
-  }
-  wire.body = std::move(*body);
-  return wire;
+  return finalize_wire_request(doc, root, req.extra_body, "/chat/completions");
 }
 
 usage_info parse_native_usage(yyjson_val* u) {
@@ -550,18 +524,11 @@ chat_message parse_native_message(yyjson_val* msg) {
 
 result<response> decode_native_response(std::string_view body, std::string_view request_id,
                                         bool capture_raw) {
-  auto doc = read_yyjson(body);
+  auto doc = parse_json_object_or_vendor_error(
+      body, "Chat Completions response must be a JSON object", "OpenAI Chat provider error",
+      request_id);
   if (!doc) {
     return std::unexpected(doc.error());
-  }
-  if (!yyjson_is_obj(doc->root)) {
-    return std::unexpected(
-        error{error_kind::decode, "Chat Completions response must be a JSON object"});
-  }
-  if (yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
-      err_val != nullptr && !yyjson_is_null(err_val)) {
-    return std::unexpected(
-        vendor_error_from_yyjson(err_val, "OpenAI Chat provider error", 200, request_id));
   }
 
   response out;
@@ -664,18 +631,7 @@ llm::response native_response_to_unified(response const& r) {
 // Options go through the same mapping that serves native client_views (defaults_to_native), so a
 // client-level default and a per-call value reach the wire identically on both layers.
 request unified_to_native_request(generate_request const& req, endpoint const& ep) {
-  request out = defaults_to_native(
-      request_defaults{
-          .model = req.model,
-          .system = req.system,
-          .tools = req.tools,
-          .choice = req.choice,
-          .options = req.options,
-          .extra_headers = req.extra_headers,
-          .timeout = req.timeout,
-          .retry = req.retry,
-      },
-      ep);
+  request out = defaults_to_native(to_request_defaults(req), ep);
   out.inherit_defaults = false;
 
   if (auto sys = req.system.resolve(); sys && !sys->empty()) {
@@ -852,16 +808,10 @@ class chat_stream_core {
       agg_.saw_done = true;
       return std::nullopt;
     }
-    auto doc = read_yyjson(data);
+    auto doc = parse_json_object_or_vendor_error(data, "SSE chunk must be a JSON object",
+                                                 "OpenAI Chat stream error");
     if (!doc) {
       return std::unexpected(doc.error());
-    }
-    if (!yyjson_is_obj(doc->root)) {
-      return std::unexpected(error{error_kind::decode, "SSE chunk must be a JSON object"});
-    }
-    if (yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
-        err_val != nullptr && !yyjson_is_null(err_val)) {
-      return std::unexpected(vendor_error_from_yyjson(err_val, "OpenAI Chat stream error", 200));
     }
 
     agg_.saw_any_frame = true;
@@ -993,39 +943,14 @@ using native_chat_stream_decoder = core_stream_decoder<chunk, response, chat_str
 
 // The Unified view of the same state machine. A tool call is announced once its slot carries an id
 // or a name, fed argument deltas, and completed when its choice finishes or "[DONE]" arrives.
-class unified_chat_stream_decoder final : public stream_decoder {
+class unified_chat_stream_decoder final
+    : public unified_stream_decoder_base<unified_chat_stream_decoder, chat_stream_core,
+                                         native_response_to_unified> {
  public:
-  explicit unified_chat_stream_decoder(bool capture_raw) : core_(capture_raw) {}
+  using unified_stream_decoder_base::unified_stream_decoder_base;
 
-  task<result<bool>> on_sse_event(std::string_view event_name, std::string_view data,
-                                  event_emitter& emit) override {
-    auto frame = core_.on_event(event_name, data);
-    if (!frame) {
-      co_return std::unexpected(frame.error());
-    }
-    if (!*frame) {
-      co_return co_await flush_all(emit);
-    }
-    co_return co_await project(std::move(**frame), emit);
-  }
+  task<bool> on_done(event_emitter& emit) { return flush_all(emit); }
 
-  result<llm::response> finish(std::string_view request_id) override {
-    auto nat = core_.finish(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
-  result<llm::response> finish_partial(std::string_view request_id) override {
-    auto nat = core_.finish_partial(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
- private:
   task<bool> project(chunk&& ck, event_emitter& emit) {
     auto const& agg = core_.state();
     if (!started_ && (!agg.id.empty() || !agg.model.empty())) {
@@ -1092,6 +1017,7 @@ class unified_chat_stream_decoder final : public stream_decoder {
     co_return true;
   }
 
+ private:
   task<bool> flush_choice(std::int32_t choice, std::size_t choice_idx, event_emitter& emit) {
     auto const& tools = core_.state().choices.at(choice).tools;
     for (std::size_t i = 0; i < tools.size(); ++i) {
@@ -1122,102 +1048,57 @@ class unified_chat_stream_decoder final : public stream_decoder {
     co_return true;
   }
 
-  chat_stream_core core_;
   bool started_ = false;
   std::set<std::pair<std::int32_t, std::size_t>> started_tools_;
   std::set<std::pair<std::int32_t, std::size_t>> done_tools_;
 };
 
-class chat_adapter final : public protocol_adapter {
- public:
-  protocol_kind kind() const noexcept override { return protocol_kind::openai_chat; }
+struct chat_traits {
+  static constexpr protocol_kind kind = protocol_kind::openai_chat;
+  static constexpr bool supports_openrouter_empty_model = true;
+  using request_type = request;
+  using response_type = response;
+  using stream_event_type = chunk;
 
-  result<encoded_wire_request> encode_request(generate_request const& req, endpoint const& ep,
-                                              bool stream) const override {
-    if (auto v = validate_req(req, ep); !v) {
-      return std::unexpected(v.error());
-    }
-    bool allow_empty_model = ep.dialect.openrouter_extensions &&
-                             req.options.openrouter.fallback_models.has_value() &&
-                             !req.options.openrouter.fallback_models.value().empty();
-    auto nat = unified_to_native_request(req, ep);
-    return encode_native_request(nat, ep, stream, allow_empty_model);
+  static request defaults_to_native(request_defaults const& d, endpoint const& ep) {
+    return proto::openai_chat::defaults_to_native(d, ep);
   }
-
-  result<llm::response> decode_response(std::string_view body, std::string_view request_id,
-                                        bool capture_raw) const override {
-    auto nat = decode_native_response(body, request_id, capture_raw);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
+  static request merge_native(request const& base, request const& over) {
+    return merge_native_requests(base, over);
   }
-
-  std::unique_ptr<stream_decoder> make_stream_decoder(endpoint const&,
-                                                      bool capture_raw) const override {
+  static result<request> unified_to_native(generate_request const& req, endpoint const& ep) {
+    return unified_to_native_request(req, ep);
+  }
+  static result<encoded_wire_request> encode_native(request const& req, endpoint const& ep,
+                                                    bool stream, bool allow_or_empty_model) {
+    return encode_native_request(req, ep, stream, allow_or_empty_model);
+  }
+  static result<response> decode_native(std::string_view body, std::string_view request_id,
+                                        bool capture_raw) {
+    return decode_native_response(body, request_id, capture_raw);
+  }
+  static llm::response native_to_unified(response const& r) {
+    return native_response_to_unified(r);
+  }
+  static std::unique_ptr<stream_decoder> make_unified_decoder(endpoint const&, bool capture_raw) {
     return std::make_unique<unified_chat_stream_decoder>(capture_raw);
+  }
+  static std::unique_ptr<typed_stream_decoder<chunk, response>> make_native_decoder(
+      endpoint const&, bool capture_raw) {
+    return std::make_unique<native_chat_stream_decoder>(capture_raw);
   }
 };
 
-request resolve_view_request(client_core const& core, endpoint const& ep,
-                             request const& view_defaults, request const& call) {
-  if (!call.inherit_defaults) {
-    return call;
-  }
-  auto client_defs = core.defaults.load(std::memory_order_acquire);
-  auto base = defaults_to_native(*client_defs, ep);
-  auto mid = merge_native_requests(base, view_defaults);
-  return merge_native_requests(mid, call);
-}
+using chat_adapter = basic_protocol_adapter<chat_traits>;
 
 }  // namespace
 
 task<result<response>> client_view::create(request req) const {
-  auto effective = resolve_view_request(*core_, endpoint_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, false);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::openai_chat,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_unary_custom<response>(
-      std::move(params), std::move(*wire),
-      [capture_raw](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw);
-      });
+  return execute_native_unary<chat_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 task<result<chat_stream>> client_view::create_stream(request req) const {
-  auto effective = resolve_view_request(*core_, endpoint_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, true);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw_stream = effective.capture_raw.resolve().value_or(false);
-  bool capture_raw_fallback = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::openai_chat,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_stream_custom<chunk, response>(
-      std::move(params), std::move(*wire),
-      [capture_raw_stream]() -> std::unique_ptr<typed_stream_decoder<chunk, response>> {
-        return std::make_unique<native_chat_stream_decoder>(capture_raw_stream);
-      },
-      [capture_raw_fallback](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw_fallback);
-      });
+  return execute_native_stream<chat_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 client_view client_view::with_defaults(request defaults) const {

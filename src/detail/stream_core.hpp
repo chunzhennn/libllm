@@ -1,6 +1,12 @@
 #pragma once
 
+#include "detail/yyjson_codec.hpp"
+
 #include <llm/protocol/adapter.hpp>
+
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace llm::detail {
 
@@ -45,6 +51,60 @@ class core_stream_decoder final : public typed_stream_decoder<Event, Response> {
   }
 
  private:
+  Core core_;
+};
+
+// CRTP base for Unified stream decoders backed by a protocol stream core. Derived classes only
+// supply `project(Frame&&, [std::string_view data,] event_emitter&)` and optionally override
+// `on_done(event_emitter&)`.
+template <class Derived, class Core, auto ToUnified>
+class unified_stream_decoder_base : public stream_decoder {
+ public:
+  template <class... Args>
+  explicit unified_stream_decoder_base(Args&&... args) : core_(std::forward<Args>(args)...) {}
+
+  task<result<bool>> on_sse_event(std::string_view event_name, std::string_view data,
+                                  event_emitter& emit) override {
+    auto frame = core_.on_event(event_name, data);
+    if (!frame) {
+      co_return std::unexpected(frame.error());
+    }
+    if (!*frame) {
+      co_return co_await static_cast<Derived*>(this)->on_done(emit);
+    }
+    auto& self = *static_cast<Derived*>(this);
+    if constexpr (requires { self.project(std::move(**frame), data, emit); }) {
+      co_return co_await self.project(std::move(**frame), data, emit);
+    } else {
+      co_return co_await self.project(std::move(**frame), emit);
+    }
+  }
+
+  result<llm::response> finish(std::string_view request_id) override {
+    auto nat = core_.finish(request_id);
+    if (!nat) {
+      return std::unexpected(nat.error());
+    }
+    return ToUnified(*nat);
+  }
+
+  result<llm::response> finish_partial(std::string_view request_id) override {
+    auto nat = core_.finish_partial(request_id);
+    if (!nat) {
+      return std::unexpected(nat.error());
+    }
+    return ToUnified(*nat);
+  }
+
+ protected:
+  task<bool> on_done(event_emitter&) { co_return true; }
+
+  static task<bool> emit_vendor_event(std::string_view event_type, std::string_view data,
+                                      event_emitter& emit) {
+    co_return co_await emit(stream_events::vendor_event{
+        std::string{event_type}, parse_json_yy(data).value_or(json(nullptr))});
+  }
+
   Core core_;
 };
 

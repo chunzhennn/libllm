@@ -5,6 +5,7 @@
 #include "detail/pipeline.hpp"
 #include "detail/protocol_common.hpp"
 #include "detail/protocol_factory.hpp"
+#include "detail/protocol_ops.hpp"
 #include "detail/stream_core.hpp"
 #include "detail/yyjson_codec.hpp"
 
@@ -45,15 +46,7 @@ request defaults_to_native(request_defaults const& d, endpoint const& ep) {
   out.stop_sequences = d.options.stop;
   out.metadata_user_id = d.options.user;
   out.beta_headers = d.options.anthropic.beta_headers;
-  json extra = json::object();
-  merge_gateway_extras(d.options, ep, extra);
-  if (!extra.empty()) {
-    out.extra_body = std::move(extra);
-  }
-  out.capture_raw = d.options.capture_raw_response;
-  out.extra_headers = d.extra_headers;
-  out.timeout = d.timeout;
-  out.retry = d.retry;
+  copy_gateway_defaults(d, ep, out);
 
   if (d.tools.is_cleared()) {
     out.tools = unset;
@@ -126,16 +119,7 @@ request merge_native_requests(request const& base, request const& over) {
   out.thinking = mp(base.thinking, over.thinking);
   out.metadata_user_id = mp(base.metadata_user_id, over.metadata_user_id);
   out.beta_headers = mp(base.beta_headers, over.beta_headers);
-  out.capture_raw = mp(base.capture_raw, over.capture_raw);
-  if (base.extra_body.has_value() && over.extra_body.has_value()) {
-    out.extra_body = deep_merge_json(base.extra_body.value(), over.extra_body.value());
-  } else {
-    out.extra_body = mp(base.extra_body, over.extra_body);
-  }
-  out.extra_headers = merge_headers(base.extra_headers, over.extra_headers);
-  out.timeout = mp(base.timeout, over.timeout);
-  out.retry = mp(base.retry, over.retry);
-  out.inherit_defaults = true;
+  merge_common_request_fields(base, over, out);
   return out;
 }
 
@@ -411,12 +395,7 @@ result<encoded_wire_request> encode_native_request(request const& req, endpoint 
 
   doc.add_bool(root, "stream", stream);
 
-  if (auto eb = req.extra_body.resolve(); eb && eb->is_object()) {
-    doc.merge_object(root, *eb);
-  }
-
-  encoded_wire_request out;
-  out.path = "/messages";
+  std::vector<http_header> headers;
   if (auto betas = req.beta_headers.resolve(); betas && !betas->empty()) {
     std::string joined;
     for (auto const& b : *betas) {
@@ -426,15 +405,10 @@ result<encoded_wire_request> encode_native_request(request const& req, endpoint 
       joined += b;
     }
     if (!joined.empty()) {
-      out.headers.push_back({"anthropic-beta", std::move(joined)});
+      headers.push_back({"anthropic-beta", std::move(joined)});
     }
   }
-  auto body = doc.dump(root);
-  if (!body) {
-    return std::unexpected(error{error_kind::serialization, "failed to serialize request body"});
-  }
-  out.body = std::move(*body);
-  return out;
+  return finalize_wire_request(doc, root, req.extra_body, "/messages", {}, std::move(headers));
 }
 
 usage_info parse_native_usage(yyjson_val* u) {
@@ -528,19 +502,11 @@ response parse_native_response_obj(yyjson_val* root, std::string_view request_id
 
 result<response> decode_native_response(std::string_view body, std::string_view request_id,
                                         bool capture_raw) {
-  auto doc = read_yyjson(body);
+  auto doc = parse_json_object_or_vendor_error(
+      body, "Anthropic response must be a JSON object", "Anthropic provider error", request_id,
+      true);
   if (!doc) {
     return std::unexpected(doc.error());
-  }
-  if (!yyjson_is_obj(doc->root)) {
-    return std::unexpected(error{error_kind::decode, "Anthropic response must be a JSON object"});
-  }
-  if (yy_str(doc->root, "type") == "error" ||
-      (yyjson_obj_get(doc->root, "error") != nullptr &&
-       !yyjson_is_null(yyjson_obj_get(doc->root, "error")))) {
-    yyjson_val* err_val = yyjson_obj_get(doc->root, "error");
-    return std::unexpected(vendor_error_from_yyjson(err_val != nullptr ? err_val : doc->root,
-                                                    "Anthropic provider error", 200, request_id));
   }
   return parse_native_response_obj(doc->root, request_id, capture_raw);
 }
@@ -732,30 +698,13 @@ result<content_block> unified_part_to_native(content_part const& p) {
 }
 
 result<request> unified_to_native_request(generate_request const& req, endpoint const& ep) {
-  request out = defaults_to_native(
-      request_defaults{
-          .model = req.model,
-          .system = req.system,
-          .tools = req.tools,
-          .choice = req.choice,
-          .options = req.options,
-          .extra_headers = req.extra_headers,
-          .timeout = req.timeout,
-          .retry = req.retry,
-      },
-      ep);
+  request out = defaults_to_native(to_request_defaults(req), ep);
   out.inherit_defaults = false;
 
   std::string sys = req.system.resolve().value_or("");
   for (auto const& m : req.messages) {
     if (m.role == role::system || m.role == role::developer) {
-      auto t = content_text(m.parts);
-      if (!t.empty()) {
-        if (!sys.empty()) {
-          sys += "\n\n";
-        }
-        sys += t;
-      }
+      append_system_text(sys, content_text(m.parts));
       continue;
     }
 
@@ -879,18 +828,12 @@ class anthropic_stream_core {
       agg_.saw_end = true;
       return std::nullopt;
     }
-    auto doc = read_yyjson(data);
+    auto doc = parse_json_object(data, "Anthropic SSE data must be JSON object");
     if (!doc) {
       return std::unexpected(doc.error());
     }
-    if (!yyjson_is_obj(doc->root)) {
-      return std::unexpected(error{error_kind::decode, "Anthropic SSE data must be JSON object"});
-    }
 
-    std::string_view name = event_name;
-    if (name.empty() || name == "message") {
-      name = yy_str(doc->root, "type", "message");
-    }
+    std::string_view name = resolve_sse_event_type(event_name, doc->root);
     last_event_type_.assign(name);
 
     if (agg_.capture_raw) {
@@ -1025,39 +968,12 @@ using native_anthropic_stream_decoder = core_stream_decoder<event, response, ant
 
 // The Unified view of the same state machine. Events with a Unified counterpart are mapped, the
 // others are forwarded verbatim as vendor_event (ping is only a keep-alive and is dropped).
-class unified_anthropic_stream_decoder final : public stream_decoder {
+class unified_anthropic_stream_decoder final
+    : public unified_stream_decoder_base<unified_anthropic_stream_decoder, anthropic_stream_core,
+                                         native_response_to_unified> {
  public:
-  explicit unified_anthropic_stream_decoder(bool capture_raw) : core_(capture_raw) {}
+  using unified_stream_decoder_base::unified_stream_decoder_base;
 
-  task<result<bool>> on_sse_event(std::string_view event_name, std::string_view data,
-                                  event_emitter& emit) override {
-    auto frame = core_.on_event(event_name, data);
-    if (!frame) {
-      co_return std::unexpected(frame.error());
-    }
-    if (!*frame) {
-      co_return true;
-    }
-    co_return co_await project(std::move(**frame), data, emit);
-  }
-
-  result<llm::response> finish(std::string_view request_id) override {
-    auto nat = core_.finish(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
-  result<llm::response> finish_partial(std::string_view request_id) override {
-    auto nat = core_.finish_partial(request_id);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
-  }
-
- private:
   task<bool> project(event&& ev, std::string_view data, event_emitter& emit) {
     co_return co_await match(
         std::move(ev),
@@ -1073,9 +989,9 @@ class unified_anthropic_stream_decoder final : public stream_decoder {
         [&](auto&&) { return vendor(data, emit); });
   }
 
+ private:
   task<bool> vendor(std::string_view data, event_emitter& emit) {
-    co_return co_await emit(stream_events::vendor_event{
-        std::string{core_.last_event_type()}, parse_json_yy(data).value_or(json(nullptr))});
+    return emit_vendor_event(core_.last_event_type(), data, emit);
   }
 
   task<bool> on_message_start(events::message_start&& e, event_emitter& emit) {
@@ -1138,102 +1054,54 @@ class unified_anthropic_stream_decoder final : public stream_decoder {
                                                           e.native_stop_reason});
   }
 
-  anthropic_stream_core core_;
 };
 
-class anthropic_adapter final : public protocol_adapter {
- public:
-  protocol_kind kind() const noexcept override { return protocol_kind::anthropic; }
+struct anthropic_traits {
+  static constexpr protocol_kind kind = protocol_kind::anthropic;
+  static constexpr bool supports_openrouter_empty_model = true;
+  using request_type = request;
+  using response_type = response;
+  using stream_event_type = event;
 
-  result<encoded_wire_request> encode_request(generate_request const& req, endpoint const& ep,
-                                              bool stream) const override {
-    if (auto v = validate_req(req, ep); !v) {
-      return std::unexpected(v.error());
-    }
-    bool allow_empty_model = ep.dialect.openrouter_extensions &&
-                             req.options.openrouter.fallback_models.has_value() &&
-                             !req.options.openrouter.fallback_models.value().empty();
-    auto nat = unified_to_native_request(req, ep);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return encode_native_request(*nat, ep, stream, allow_empty_model);
+  static request defaults_to_native(request_defaults const& d, endpoint const& ep) {
+    return proto::anthropic::defaults_to_native(d, ep);
   }
-
-  result<llm::response> decode_response(std::string_view body, std::string_view request_id,
-                                        bool capture_raw) const override {
-    auto nat = decode_native_response(body, request_id, capture_raw);
-    if (!nat) {
-      return std::unexpected(nat.error());
-    }
-    return native_response_to_unified(*nat);
+  static request merge_native(request const& base, request const& over) {
+    return merge_native_requests(base, over);
   }
-
-  std::unique_ptr<stream_decoder> make_stream_decoder(endpoint const&,
-                                                      bool capture_raw) const override {
+  static result<request> unified_to_native(generate_request const& req, endpoint const& ep) {
+    return unified_to_native_request(req, ep);
+  }
+  static result<encoded_wire_request> encode_native(request const& req, endpoint const& ep,
+                                                    bool stream, bool allow_or_empty_model) {
+    return encode_native_request(req, ep, stream, allow_or_empty_model);
+  }
+  static result<response> decode_native(std::string_view body, std::string_view request_id,
+                                        bool capture_raw) {
+    return decode_native_response(body, request_id, capture_raw);
+  }
+  static llm::response native_to_unified(response const& r) {
+    return native_response_to_unified(r);
+  }
+  static std::unique_ptr<stream_decoder> make_unified_decoder(endpoint const&, bool capture_raw) {
     return std::make_unique<unified_anthropic_stream_decoder>(capture_raw);
   }
+  static std::unique_ptr<typed_stream_decoder<event, response>> make_native_decoder(
+      endpoint const&, bool capture_raw) {
+    return std::make_unique<native_anthropic_stream_decoder>(capture_raw);
+  }
 };
 
-request resolve_view_request(client_core const& core, endpoint const& ep,
-                             request const& view_defaults, request const& call) {
-  if (!call.inherit_defaults) {
-    return call;
-  }
-  auto client_defs = core.defaults.load(std::memory_order_acquire);
-  auto base = defaults_to_native(*client_defs, ep);
-  auto mid = merge_native_requests(base, view_defaults);
-  return merge_native_requests(mid, call);
-}
+using anthropic_adapter = basic_protocol_adapter<anthropic_traits>;
 
 }  // namespace
 
 task<result<response>> client_view::create(request req) const {
-  auto effective = resolve_view_request(*core_, endpoint_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, false);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::anthropic,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_unary_custom<response>(
-      std::move(params), std::move(*wire),
-      [capture_raw](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw);
-      });
+  return execute_native_unary<anthropic_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 task<result<messages_stream>> client_view::create_stream(request req) const {
-  auto effective = resolve_view_request(*core_, endpoint_, defaults_, req);
-  auto wire = encode_native_request(effective, endpoint_, true);
-  if (!wire) {
-    co_return std::unexpected(wire.error());
-  }
-  bool capture_raw_stream = effective.capture_raw.resolve().value_or(false);
-  bool capture_raw_fallback = effective.capture_raw.resolve().value_or(true);
-  execution_params params{
-      .ep = endpoint_,
-      .proto = protocol_kind::anthropic,
-      .model = effective.model.resolve().value_or(""),
-      .extra_headers = std::move(effective.extra_headers),
-      .timeout = effective.timeout.resolve(),
-      .retry = effective.retry.resolve(),
-  };
-  co_return co_await core_->execute_stream_custom<event, response>(
-      std::move(params), std::move(*wire),
-      [capture_raw_stream]() -> std::unique_ptr<typed_stream_decoder<event, response>> {
-        return std::make_unique<native_anthropic_stream_decoder>(capture_raw_stream);
-      },
-      [capture_raw_fallback](std::string_view body, std::string_view rid) {
-        return decode_native_response(body, rid, capture_raw_fallback);
-      });
+  return execute_native_stream<anthropic_traits>(core_, endpoint_, defaults_, std::move(req));
 }
 
 client_view client_view::with_defaults(request defaults) const {
